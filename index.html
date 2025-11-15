@@ -1,0 +1,622 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Focus Oasis - To-Do List, Story, & Ambience</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Load Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- Load Tone.js for Ambient Sound Generation -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.min.js"></script>
+    
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+        
+        /* Base light theme colors */
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f0fdf4; /* Light mint green background */
+            transition: background-color 0.3s, color 0.3s;
+        }
+
+        /* Custom Scrollbar for focus list - Light Mode Only */
+        .scroll-container {
+            max-height: 400px;
+            overflow-y: auto;
+            scrollbar-width: thin;
+            scrollbar-color: #a7f3d0 #f0fdf4; /* Thumb and Track */
+        }
+        .scroll-container::-webkit-scrollbar {
+            width: 8px;
+        }
+        .scroll-container::-webkit-scrollbar-thumb {
+            background-color: #a7f3d0; /* Mint green thumb */
+            border-radius: 4px;
+        }
+        .scroll-container::-webkit-scrollbar-track {
+            background-color: #f0fdf4;
+        }
+        
+        /* Shared card styling - Light Mode Only */
+        .focus-card {
+            background-color: #ffffff;
+            border: 1px solid #d1fae5; 
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05), 0 2px 4px -2px rgba(0, 0, 0, 0.05);
+            transition: box-shadow 0.3s, background-color 0.3s, border-color 0.3s;
+        }
+        .focus-card:hover {
+            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -4px rgba(0, 0, 0, 0.1);
+        }
+    </style>
+    <!-- Firebase SDK Imports -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, collection, onSnapshot, setDoc, deleteDoc, query, serverTimestamp, updateDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // --- 1. GLOBAL VARIABLES & UTILITIES ---
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+        
+        let app;
+        let db;
+        let auth;
+        let userId = null;
+        
+        // Custom Modal for confirmation (replaces alert/confirm)
+        const showModal = (message, onConfirm) => {
+            const modal = document.getElementById('custom-modal');
+            document.getElementById('modal-message').textContent = message;
+            
+            const confirmBtn = document.getElementById('modal-confirm-btn');
+            confirmBtn.onclick = () => {
+                onConfirm();
+                modal.classList.add('hidden');
+            };
+            
+            document.getElementById('modal-cancel-btn').onclick = () => {
+                modal.classList.add('hidden');
+            };
+            
+            modal.classList.remove('hidden');
+        };
+
+        // Utility for exponential backoff delay
+        const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+        // --- 2. FIREBASE INITIALIZATION & AUTH ---
+        async function initializeFirebase() {
+            if (Object.keys(firebaseConfig).length === 0) {
+                console.error("Firebase config is missing.");
+                document.getElementById('loading-message').textContent = "Error: Firebase configuration is missing.";
+                return;
+            }
+            
+            try {
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+
+                document.getElementById('loading-message').textContent = "Authenticating...";
+
+                let authenticated = false;
+                const maxRetries = 2;
+                let currentDelay = 1000; // 1 second starting delay
+
+                for (let i = 0; i < maxRetries; i++) {
+                    try {
+                        if (initialAuthToken) {
+                            await signInWithCustomToken(auth, initialAuthToken);
+                        } else {
+                            await signInAnonymously(auth);
+                        }
+                        authenticated = true;
+                        break; // Exit loop on successful sign-in
+                    } catch (error) {
+                        if (i < maxRetries - 1) {
+                            console.warn(`Authentication attempt failed. Retrying in ${currentDelay / 1000}s...`);
+                            await delay(currentDelay);
+                            currentDelay *= 2; // Exponential backoff
+                        } else {
+                            throw error; // Re-throw the error on the last attempt
+                        }
+                    }
+                }
+                
+                if (!authenticated) {
+                     // Should not be reached if error is thrown, but good for safety
+                     throw new Error("Failed to authenticate after multiple retries.");
+                }
+
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        document.getElementById('loading-message').textContent = "";
+                        document.getElementById('main-content').classList.remove('hidden');
+                        document.getElementById('user-id-display').textContent = `User ID: ${userId}`;
+                        setupTasksListener();
+                    } else {
+                        console.log("No user signed in.");
+                        document.getElementById('loading-message').textContent = "Authentication failed. Please refresh.";
+                    }
+                });
+            } catch (error) {
+                console.error("Firebase initialization or auth error:", error);
+                document.getElementById('loading-message').textContent = `Authentication Error: ${error.message}. Check network connection.`;
+            }
+        }
+        
+        // --- 3. TO-DO LIST LOGIC (Firestore) ---
+        const taskInput = document.getElementById('task-input');
+        const taskList = document.getElementById('task-list');
+
+        function getTasksCollectionRef() {
+            // Path: /artifacts/{appId}/users/{userId}/tasks
+            if (!db || !userId) {
+                console.error("Database or User ID not initialized for Firestore operation.");
+                return null;
+            }
+            return collection(db, 'artifacts', appId, 'users', userId, 'tasks');
+        }
+
+        async function addTask() {
+            const title = taskInput.value.trim();
+            if (!title) return;
+            
+            const tasksRef = getTasksCollectionRef();
+            if (!tasksRef) return;
+
+
+            try {
+                // setDoc with an auto-generated ID (no ID passed to doc function)
+                await setDoc(doc(tasksRef), {
+                    title: title,
+                    completed: false,
+                    createdAt: serverTimestamp(),
+                    userId: userId 
+                });
+                taskInput.value = ''; // Clear input
+            } catch (e) {
+                console.error("Error adding document: ", e);
+            }
+        }
+
+        async function toggleTask(taskId, isCompleted) {
+            const tasksRef = getTasksCollectionRef();
+            if (!tasksRef) return;
+            
+            try {
+                await updateDoc(doc(tasksRef, taskId), {
+                    completed: !isCompleted
+                });
+            } catch (e) {
+                console.error("Error toggling task: ", e);
+            }
+        }
+
+        async function deleteTask(taskId) {
+            const message = "Are you sure you want to delete this task?";
+            const tasksRef = getTasksCollectionRef();
+            if (!tasksRef) return;
+
+            showModal(message, async () => {
+                try {
+                    await deleteDoc(doc(tasksRef, taskId));
+                } catch (e) {
+                    console.error("Error deleting task: ", e);
+                }
+            });
+        }
+        
+        document.getElementById('add-task-btn').addEventListener('click', addTask);
+        taskInput.addEventListener('keypress', (e) => {
+            if (e.key === 'Enter') {
+                addTask();
+            }
+        });
+
+        // Render the tasks list
+        function renderTasks(tasks) {
+            taskList.innerHTML = ''; 
+            
+            tasks.sort((a, b) => {
+                // Incomplete tasks first (a.completed ? 1 : -1)
+                if (a.completed !== b.completed) {
+                    return a.completed ? 1 : -1; 
+                }
+                // Then sort by creation time (newest first)
+                if (a.createdAt && b.createdAt) {
+                     // Note: We sort in memory as orderBy is restricted.
+                     return b.createdAt.toDate().getTime() - a.createdAt.toDate().getTime();
+                }
+                return 0; 
+            });
+
+
+            if (tasks.length === 0) {
+                taskList.innerHTML = '<li class="text-gray-500 p-2 text-center">Start your day by adding a task!</li>';
+                return;
+            }
+
+            tasks.forEach(task => {
+                const li = document.createElement('li');
+                li.className = `flex items-center justify-between p-3 my-2 rounded-lg transition duration-200 ${
+                    task.completed 
+                        ? 'bg-green-100 text-gray-500 line-through' 
+                        : 'bg-white hover:bg-green-50'
+                }`;
+                li.innerHTML = `
+                    <div class="flex items-center space-x-3 w-full">
+                        <input type="checkbox" id="task-${task.id}" ${task.completed ? 'checked' : ''} 
+                               class="w-5 h-5 text-green-600 bg-gray-100 border-gray-300 rounded focus:ring-green-500">
+                        <label for="task-${task.id}" class="flex-grow cursor-pointer">${task.title}</label>
+                    </div>
+                    <button class="text-red-500 hover:text-red-600 p-1 rounded-full transition duration-150" data-task-id="${task.id}" data-action="delete">
+                        <i data-lucide="trash-2" class="w-5 h-5"></i>
+                    </button>
+                `;
+
+                li.querySelector('input[type="checkbox"]').addEventListener('change', () => toggleTask(task.id, task.completed));
+                li.querySelector('[data-action="delete"]').addEventListener('click', () => deleteTask(task.id));
+
+                taskList.appendChild(li);
+                lucide.createIcons();
+            });
+        }
+        
+        function setupTasksListener() {
+            if (!db || !userId) return;
+
+            const tasksRef = getTasksCollectionRef();
+            if (!tasksRef) return;
+            
+            const q = query(tasksRef);
+
+            // Listen for real-time changes using onSnapshot (this ensures persistence)
+            onSnapshot(q, (snapshot) => {
+                const tasks = snapshot.docs.map(doc => ({
+                    id: doc.id,
+                    ...doc.data()
+                }));
+                renderTasks(tasks);
+            }, (error) => {
+                console.error("Firestore snapshot error:", error);
+                taskList.innerHTML = `<li class="text-red-500 p-4 text-center">Error loading tasks: ${error.message}</li>`;
+            });
+        }
+
+        // --- 4. DAILY CONTENT LOGIC (Story, and Quote) ---
+        const stories = [
+            { id: 1, title: "The Mist and the Mountain", content: "The old cartographer never drew the mountain peak the same way twice. He claimed the mist that clung to its summit wasn't moisture, but forgotten memories of the earth. Today's quest is to climb the mundane hills in your life and find the forgotten gems waiting there, shrouded in your own morning fog. Remember, a single good step is a masterpiece in motion." },
+            { id: 2, title: "The Clockwork Acorn", content: "In a hidden grove, there existed a single oak that grew clockwork acorns. They ticked softly, not counting time, but measuring potential. If you held one, you felt the weight of all the things you *could* do. Don't worry about the past or the distant future; focus only on the next few ticks. Potential is best realized in the immediate, small action." },
+            { id: 3, title: "The Silent Library", content: "The most valuable books in the Silent Library weren't written with ink, but with silence. Every page contained an hour of quiet contemplation. Before you tackle your tasks, take one minute to 'read' a silent page. Let the quiet settle your thoughts and sharpen your focus for the tasks ahead. The deepest truths often arrive in the absence of noise." },
+            { id: 4, title: "The Desert Bloom", content: "A tiny seed, carried miles by the wind, landed in the driest part of the crimson desert. It waited, patient, through weeks of heat. Then, with a single, unexpected drop of rain, it unfurled a massive, vibrant yellow flower. Your tasks today are the drops of water. Even the smallest one contributes to the bloom you are waiting to see. Be the desert bloom." },
+            { id: 5, title: "The Ship in the Bottle", content: "A craftsman spent weeks meticulously assembling a grand, three-masted ship inside a clear glass bottle. His secret was patience and precision, working with tools barely visible to the eye. Your daily tasks are the rigging and sails. Take pride in the small details, for they are what make the final, perfect shape visible through the clear glass of your completed day." },
+            { id: 6, title: "The Comet's Tail", content: "The comet leaves a spectacular tail of light behind it, not because it's actively trying to light the sky, but because of the residue it naturally sheds as it moves. Don't chase perfection; just move forward. The 'tail' of productivity and accomplishment will naturally follow your consistent effort. Trust the forward motion." }
+        ];
+
+        const quotes = [
+            { id: 101, text: "The best way to get started is to quit talking and begin doing.", author: "Walt Disney" },
+            { id: 102, text: "The future belongs to those who believe in the beauty of their dreams.", author: "Eleanor Roosevelt" },
+            { id: 103, text: "The successful warrior is the average man, with laser-like focus.", author: "Bruce Lee" },
+            { id: 104, text: "The mind is everything. What you think you become.", author: "Buddha" },
+            { id: 105, text: "I find that the harder I work, the more luck I seem to have.", author: "Thomas Jefferson" },
+            { id: 106, text: "Don't count the days, make the days count.", author: "Muhammad Ali" }
+        ];
+        
+        // Function to select daily content (Story, Quote)
+        function getDailySelection(items, keyPrefix) {
+            const today = new Date().toISOString().slice(0, 10); 
+            const savedData = JSON.parse(localStorage.getItem(keyPrefix + '_data') || '{}');
+
+            let currentItem = null;
+
+            if (savedData.date === today && savedData.itemId) {
+                currentItem = items.find(i => i.id === savedData.itemId);
+            }
+
+            if (!currentItem) {
+                const dayOfYear = Math.floor((new Date() - new Date(new Date().getFullYear(), 0, 0)) / 86400000);
+                const itemIndex = dayOfYear % items.length;
+                
+                currentItem = items[itemIndex];
+
+                localStorage.setItem(keyPrefix + '_data', JSON.stringify({
+                    date: today,
+                    itemId: currentItem.id
+                }));
+            }
+            return currentItem;
+        }
+
+        function renderStory() {
+            const story = getDailySelection(stories, 'focus_oasis_story');
+            if (story) {
+                document.getElementById('story-title').textContent = story.title;
+                document.getElementById('story-content').textContent = story.content;
+            } else {
+                document.getElementById('story-title').textContent = "A Quiet Day";
+                document.getElementById('story-content').textContent = "The storyteller is resting today.";
+            }
+        }
+        
+        function renderQuote() {
+            const quote = getDailySelection(quotes, 'focus_oasis_quote');
+            if (quote) {
+                document.getElementById('quote-text').textContent = quote.text;
+                document.getElementById('quote-author').textContent = `— ${quote.author}`;
+            } else {
+                document.getElementById('quote-text').textContent = "Today's motivation is to find peace in simplicity.";
+                document.getElementById('quote-author').textContent = "— The Oasis";
+            }
+        }
+
+        // --- 5. FOCUS SOUND LOGIC (Using Tone.js) ---
+        const playPauseBtn = document.getElementById('play-pause-btn');
+        const volumeSlider = document.getElementById('volume-slider');
+        let isPlaying = false;
+        
+        let noise;
+        let filter;
+
+        // Initialize and set up the ambient sound generator
+        async function setupToneAudio() {
+            if (typeof Tone === 'undefined') {
+                document.getElementById('sound-title').textContent = "Audio Lib Missing";
+                return;
+            }
+            
+            try {
+                // Set initial master volume based on slider value (0.5)
+                Tone.Destination.volume.value = Tone.gainToDb(parseFloat(volumeSlider.value));
+
+                // Set up the filter (low pass to make the noise sound like wind/rain/ambience)
+                filter = new Tone.Filter(300, "lowpass").toDestination();
+                
+                // Create Pink Noise generator (good for ambient sounds)
+                noise = new Tone.Noise("pink").connect(filter);
+                noise.volume.value = -10; // Keep noise level moderate
+                noise.loop = true;
+                
+                document.getElementById('sound-title').textContent = "Ambient Pink Noise (Focus Drone)";
+                
+            } catch (e) {
+                console.error("Tone.js initialization error:", e);
+                document.getElementById('sound-title').textContent = "Audio Initialization Failed";
+            }
+        }
+        
+        function toggleAudio() {
+            // Must start Tone context on first user interaction for many browsers
+            if (Tone.context.state !== 'running') {
+                Tone.start();
+            }
+
+            if (isPlaying) {
+                // Stop sound
+                noise.stop(Tone.now());
+                playPauseBtn.innerHTML = '<i data-lucide="play" class="w-6 h-6 mr-2"></i> Play Sound';
+                playPauseBtn.classList.replace('bg-green-600', 'bg-green-500');
+                playPauseBtn.classList.replace('hover:bg-green-700', 'hover:bg-green-600');
+            } else {
+                // Start sound
+                noise.start(Tone.now());
+                playPauseBtn.innerHTML = '<i data-lucide="pause" class="w-6 h-6 mr-2"></i> Pause Sound';
+                playPauseBtn.classList.replace('bg-green-500', 'bg-green-600');
+                playPauseBtn.classList.replace('hover:bg-green-600', 'hover:bg-green-700');
+            }
+            isPlaying = !isPlaying;
+            lucide.createIcons();
+        }
+
+        function updateToneVolume(volumeValue) {
+             // Convert linear volume (0 to 1) to dB scale for Tone.js
+             if (Tone && Tone.Destination) {
+                 Tone.Destination.volume.value = Tone.gainToDb(parseFloat(volumeValue));
+             }
+        }
+
+        playPauseBtn.addEventListener('click', toggleAudio);
+        volumeSlider.addEventListener('input', (e) => updateToneVolume(e.target.value));
+
+        // --- 6. DATE & TIME LOGIC ---
+        function updateClock() {
+            const now = new Date();
+            const clockElement = document.getElementById('current-clock');
+            if (!clockElement) return;
+
+            // Helper function to format time for a specific zone
+            const formatTime = (timeZone, label) => {
+                // Using hour12: true forces AM/PM format
+                const timeOptions = {
+                    hour: '2-digit', minute: '2-digit', second: '2-digit',
+                    hour12: true, 
+                    timeZone: timeZone
+                };
+                const dateOptions = {
+                    weekday: 'short', month: 'short', day: 'numeric',
+                    timeZone: timeZone
+                };
+                const zoneOptions = {
+                    timeZoneName: 'short',
+                    timeZone: timeZone
+                };
+
+                const timeString = now.toLocaleTimeString('en-US', timeOptions); // Using en-US for standard AM/PM format
+                // Extract only the date part
+                const dateString = now.toLocaleDateString('en-GB', dateOptions); 
+                // Extract only the timezone abbreviation
+                const zoneString = now.toLocaleTimeString('en-GB', zoneOptions).split(' ').pop(); 
+                
+                return `
+                    <div class="p-3 bg-green-50 rounded-xl text-center">
+                        <p class="text-sm font-semibold text-green-700 mb-1">${label}</p>
+                        <div class="flex items-end justify-center">
+                            <span class="font-bold text-2xl md:text-3xl text-green-800">${timeString}</span>
+                            <span class="text-sm ml-2 text-green-700">${zoneString}</span>
+                        </div>
+                        <span class="text-xs block text-gray-50 mt-1">${dateString}</span>
+                    </div>
+                `;
+            };
+
+            // London/Lisbon (using Europe/London)
+            const londonClock = formatTime('Europe/London', 'London / Lisbon Time');
+            
+            // USA Eastern Time (using America/New_York) as representative
+            const nycClock = formatTime('America/New_York', 'USA (New York) Time'); 
+
+            clockElement.innerHTML = `
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    ${londonClock}
+                    ${nycClock}
+                </div>
+            `;
+        }
+        
+        // --- 7. INITIALIZATION ---
+        window.onload = () => {
+            initializeFirebase();
+            renderStory(); 
+            renderQuote();
+            setupToneAudio();
+            
+            // Start the clock
+            updateClock();
+            setInterval(updateClock, 1000); 
+
+            lucide.createIcons(); 
+        };
+    </script>
+</head>
+
+<body class="transition-colors duration-300">
+    <!-- Custom Modal Structure (Used instead of alert/confirm) -->
+    <div id="custom-modal" class="hidden fixed inset-0 z-50 bg-gray-900 bg-opacity-50 flex items-center justify-center">
+        <div class="focus-card p-6 rounded-xl shadow-2xl max-w-sm w-full">
+            <h3 class="text-xl font-semibold text-gray-800 mb-3">Confirm Action</h3>
+            <p id="modal-message" class="text-gray-600 mb-6"></p>
+            <div class="flex justify-end space-x-3">
+                <button id="modal-cancel-btn" class="px-4 py-2 bg-gray-200 text-gray-700 font-medium rounded-lg hover:bg-gray-300 transition">
+                    Cancel
+                </button>
+                <button id="modal-confirm-btn" class="px-4 py-2 bg-red-500 text-white font-medium rounded-lg hover:bg-red-600 transition shadow-md">
+                    Confirm
+                </button>
+            </div>
+        </div>
+    </div>
+    
+    <div class="max-w-7xl mx-auto p-4 md:p-8">
+        <header class="py-6 border-b border-green-200 mb-8 flex justify-between items-center">
+            
+            <div class="w-6 h-6"></div> <!-- Placeholder for layout balance - Replaced theme toggle button -->
+
+            <!-- Centered Title -->
+            <div class="text-center flex-grow">
+                <h1 class="text-5xl font-extrabold text-green-800 tracking-tight">Focus Oasis</h1>
+                <p id="user-id-display" class="text-sm text-green-600 mt-2"></p>
+            </div>
+            
+            <div class="w-6 h-6"></div> <!-- Placeholder for layout balance -->
+        </header>
+
+        <!-- DATE & TIME DISPLAY -->
+        <div class="mb-8 p-4 bg-white rounded-xl shadow-lg border border-green-100">
+            <h2 class="text-xl font-bold text-green-700 mb-4 text-center">Global Focus Time</h2>
+            <div id="current-clock" class="text-green-800">
+                <!-- Inner clock text is handled by JS -->
+            </div>
+        </div>
+
+
+        <!-- Loading State -->
+        <div id="loading-message" class="text-center text-xl font-medium text-green-700 p-8">
+            Initializing application...
+        </div>
+
+        <!-- Main Content (Hidden until authenticated) -->
+        <div id="main-content" class="hidden">
+            
+            <!-- Three Panel Layout: To-Do, Quote, Story -->
+            <div class="grid grid-cols-1 lg:grid-cols-3 gap-8">
+                
+                <!-- 1. TO-DO LIST ZONE (Panel 1/3) -->
+                <section class="lg:col-span-1 p-6 focus-card rounded-xl shadow-lg">
+                    <h2 class="text-3xl font-bold text-green-700 mb-4 flex items-center">
+                        <i data-lucide="clipboard-list" class="w-6 h-6 mr-2"></i> To-Do List
+                    </h2>
+                    
+                    <!-- Task Input -->
+                    <div class="flex space-x-2 mb-4">
+                        <input type="text" id="task-input" placeholder="What are you working on? (Press Enter to add)"
+                            class="flex-grow p-3 border border-gray-300 rounded-lg focus:ring-green-500 focus:border-green-500 shadow-sm text-gray-800">
+                        <button id="add-task-btn"
+                            class="flex items-center justify-center p-3 bg-green-500 text-white font-semibold rounded-lg hover:bg-green-600 transition shadow-md">
+                            <i data-lucide="plus" class="w-6 h-6"></i>
+                        </button>
+                    </div>
+                    
+                    <!-- Task List Display -->
+                    <div class="scroll-container">
+                        <ul id="task-list" class="space-y-2">
+                            <!-- Tasks rendered by JavaScript -->
+                        </ul>
+                    </div>
+                </section>
+
+                <!-- 2. MOTIVATIONAL QUOTE ZONE (Panel 2/3) -->
+                <section class="lg:col-span-1 p-6 focus-card rounded-xl shadow-lg bg-yellow-50">
+                    <h2 class="text-3xl font-bold text-amber-600 mb-4 flex items-center">
+                        <i data-lucide="star" class="w-6 h-6 mr-2"></i> Daily Motivation
+                    </h2>
+                    
+                    <div class="p-4 border-l-4 border-amber-400 bg-white rounded-lg shadow-sm">
+                        <blockquote class="text-xl text-gray-800 leading-relaxed italic mb-2">
+                            <p id="quote-text">Loading daily wisdom...</p>
+                        </blockquote>
+                        <p id="quote-author" class="text-right text-base font-medium text-amber-700"></p>
+                    </div>
+                </section>
+                
+                <!-- 3. STORYTELLER ZONE (Panel 3/3) -->
+                <section class="lg:col-span-1 p-6 focus-card rounded-xl shadow-lg">
+                    <h2 class="text-3xl font-bold text-teal-600 mb-4 flex items-center">
+                        <i data-lucide="feather" class="w-6 h-6 mr-2"></i> Storyteller Zone
+                    </h2>
+                    <h3 id="story-title" class="text-2xl font-semibold text-gray-900 mb-3">Loading Daily Inspiration...</h3>
+                    <div id="story-content" class="text-lg text-gray-700 leading-relaxed italic border-l-4 border-teal-300 pl-4 py-2">
+                        A new story is generated each day using date-based logic to keep it consistent throughout the day.
+                    </div>
+                </section>
+            </div>
+            
+            <!-- Focus Audio Bar (Full Width Below) -->
+            <div class="mt-8">
+                <section class="p-6 bg-green-100 rounded-xl shadow-inner border border-green-300 flex flex-col sm:flex-row items-center justify-between space-y-4 sm:space-y-0">
+                    <h2 class="text-2xl font-bold text-green-800 flex items-center">
+                        <i data-lucide="volume-2" class="w-6 h-6 mr-3"></i> Nature Focus: 
+                        <span id="sound-title" class="ml-2 text-green-600 font-normal italic"></span>
+                    </h2>
+                    
+                    <div class="flex items-center space-x-4">
+                        <button id="play-pause-btn"
+                            class="flex items-center px-4 py-2 bg-green-500 text-white font-medium rounded-full hover:bg-green-600 transition shadow-md">
+                            <i data-lucide="play" class="w-6 h-6 mr-2"></i> Play Sound
+                        </button>
+                        
+                        <div class="flex items-center space-x-2">
+                            <label for="volume-slider" class="text-green-700 font-medium">Volume:</label>
+                            <input type="range" id="volume-slider" min="0" max="1" step="0.1" value="0.5"
+                                class="w-24 h-2 bg-green-200 range-sm rounded-lg appearance-none cursor-pointer focus:outline-none focus:ring-2 focus:ring-green-400">
+                        </div>
+                    </div>
+                </section>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
